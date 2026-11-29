@@ -1,0 +1,287 @@
+
+name: DS2 Master Engine
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'input/**'
+      - 'assets/**'
+      - 'expansion/**'
+      - 'tools/**'
+      - 'registry/**'
+      - 'knowledge/**'
+      - '.github/workflows/DS2-Master-Engine.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ds2-master
+  cancel-in-progress: true
+
+jobs:
+  master:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    env:
+      DS2_TARGET: NPUB31666
+      DS2_MAX_BYTES: '1500000000'
+      DS2_PRIVATE: ${{ github.event.repository.private }}
+      DS2_BUILD: ${{ runner.temp }}/ds2-build
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: DS2 Master Engine
+        id: master
+        run: |
+          python3 - <<'PY'
+          import os
+          import json
+          import hashlib
+          import subprocess
+          from pathlib import Path
+
+          root = Path.cwd()
+          build = Path(os.environ["DS2_BUILD"])
+          build.mkdir(parents=True, exist_ok=True)
+
+          report = {
+              "target": os.environ["DS2_TARGET"],
+              "status": "BLOCKED",
+              "stages": {},
+              "missing": [],
+              "errors": []
+          }
+
+          manifest = root / "input/project.json"
+          staging = build / "staging"
+          package = build / "AbyssOfFlame.pkg"
+
+          os.environ["DS2_MANIFEST"] = str(manifest)
+          os.environ["DS2_STAGING"] = str(staging)
+          os.environ["DS2_PACKAGE"] = str(package)
+
+          stages = [
+              "core",
+              "compatibility",
+              "resources",
+              "physics",
+              "world",
+              "gameplay",
+              "registry",
+              "linker",
+              "optimization",
+              "regression",
+              "native_audit"
+          ]
+
+          def save_report():
+              (build / "guardian-report.json").write_text(
+                  json.dumps(report, indent=2),
+                  encoding="utf-8"
+              )
+
+          def digest(path):
+              h = hashlib.sha256()
+              with path.open("rb") as f:
+                  for block in iter(
+                      lambda: f.read(1048576), b""
+                  ):
+                      h.update(block)
+              return h.hexdigest()
+
+          def safe_path(base, name):
+              p = base / name
+              if Path(name).is_absolute():
+                  raise RuntimeError("Absolute path rejected")
+              if ".." in Path(name).parts:
+                  raise RuntimeError("Unsafe path")
+              if not p.resolve().is_relative_to(base.resolve()):
+                  raise RuntimeError("Path outside workspace")
+              if p.is_symlink():
+                  raise RuntimeError("Symbolic link rejected")
+              return p
+
+          def run_stage(name):
+              script = root / "tools/stages" / f"{name}.py"
+              report["stages"][name] = "RUNNING"
+              save_report()
+
+              result = subprocess.run(
+                  ["python3", str(script)],
+                  cwd=root,
+                  timeout=1800
+              )
+
+              if result.returncode != 0:
+                  report["stages"][name] = "FAILED"
+                  raise RuntimeError(f"Stage failed: {name}")
+
+              report["stages"][name] = "COMPLETED"
+              save_report()
+
+          def inventory(folder):
+              result = {}
+              for p in sorted(folder.rglob("*")):
+                  if p.is_symlink():
+                      raise RuntimeError("Symbolic link in output")
+                  if p.is_file():
+                      if p.stat().st_size == 0:
+                          raise RuntimeError(f"Empty output: {p.name}")
+                      result[p.relative_to(folder).as_posix()] = {
+                          "bytes": p.stat().st_size,
+                          "sha256": digest(p)
+                      }
+              return result
+
+          try:
+              # 1. Protect original game resources
+              if os.environ["DS2_PRIVATE"] != "true":
+                  raise RuntimeError(
+                      "Set repository visibility to private"
+                  )
+
+              # 2. Load project manifest
+              if not manifest.is_file():
+                  report["missing"].append("input/project.json")
+                  raise RuntimeError("Project manifest missing")
+
+              project = json.loads(
+                  manifest.read_text(encoding="utf-8")
+              )
+
+              if project["target"] != os.environ["DS2_TARGET"]:
+                  raise RuntimeError("Incorrect PS3 target")
+
+              required = project["required_files"]
+              expected = project["install_files"]
+
+              if not required or not expected:
+                  raise RuntimeError("Incomplete project manifest")
+
+              if len(expected) != len(set(expected)):
+                  raise RuntimeError("Duplicate install paths")
+
+              # 3. Inspect input resources
+              report["input_files"] = {}
+
+              for name in required:
+                  p = safe_path(root, name)
+
+                  if not p.is_file() or p.stat().st_size == 0:
+                      report["missing"].append(name)
+                      continue
+
+                  report["input_files"][name] = {
+                      "bytes": p.stat().st_size,
+                      "sha256": digest(p)
+                  }
+
+              # 4. Check every specialized module
+              for name in stages + ["pkg", "verify_pkg"]:
+                  script = root / "tools/stages" / f"{name}.py"
+
+                  if not script.is_file():
+                      report["missing"].append(
+                          str(script.relative_to(root))
+                      )
+
+              if report["missing"]:
+                  raise RuntimeError(
+                      "Required files or modules are missing"
+                  )
+
+              # 5. Execute all production stages
+              for name in stages:
+                  run_stage(name)
+
+              # 6. Final Guardian audit
+              actual = inventory(staging)
+
+              missing = set(expected) - set(actual)
+              unexpected = set(actual) - set(expected)
+
+              if missing or unexpected:
+                  report["missing"].extend(sorted(missing))
+                  report["unexpected"] = sorted(unexpected)
+                  raise RuntimeError("Install inventory mismatch")
+
+              report["install_inventory"] = actual
+              save_report()
+
+              # 7. Package only after approval
+              run_stage("pkg")
+
+              if not package.is_file():
+                  raise RuntimeError("PKG was not generated")
+
+              size = package.stat().st_size
+              maximum = int(os.environ["DS2_MAX_BYTES"])
+
+              if size == 0 or size > maximum:
+                  raise RuntimeError("Invalid PKG size")
+
+              # 8. Verify the finished package
+              run_stage("verify_pkg")
+
+              if inventory(staging) != actual:
+                  raise RuntimeError(
+                      "Install files changed after final audit"
+                  )
+
+              if not package.is_file():
+                  raise RuntimeError("PKG missing after verification")
+
+              size = package.stat().st_size
+
+              if not 0 < size <= maximum:
+                  raise RuntimeError("Final package size rejected")
+
+              report["package"] = {
+                  "bytes": size,
+                  "sha256": digest(package)
+              }
+
+              report["status"] = "READY_FOR_PS3_TEST"
+
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write("ready=true\n")
+
+          except Exception as error:
+              report["status"] = "BLOCKED"
+              report["errors"].append(str(error))
+
+              if package.exists():
+                  package.unlink()
+
+              raise
+
+          finally:
+              save_report()
+          PY
+
+      - name: Upload Guardian Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: DS2-Guardian-Report
+          path: ${{ runner.temp }}/ds2-build/guardian-report.json
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload Approved PKG
+        if: success() && steps.master.outputs.ready == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: AbyssOfFlame-PS3
+          path: ${{ runner.temp }}/ds2-build/AbyssOfFlame.pkg
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
