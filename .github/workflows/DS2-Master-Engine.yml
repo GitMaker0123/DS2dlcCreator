@@ -1,287 +1,360 @@
-
-name: DS2 Master Engine
+name: DS2 Master Engine 2.1 Alpha
 
 on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths:
-      - 'input/**'
-      - 'assets/**'
-      - 'expansion/**'
-      - 'tools/**'
-      - 'registry/**'
-      - 'knowledge/**'
-      - '.github/workflows/DS2-Master-Engine.yml'
 
 permissions:
   contents: read
 
 concurrency:
-  group: ds2-master
+  group: ds2-master-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  DS2_TARGET: NPUB31666
+  DS2_PRIVATE: ${{ github.event.repository.private }}
+  DS2_MAX_BYTES: '1500000000'
+
 jobs:
-  master:
+  studio:
+    name: DS2 Studio Manager
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-
-    env:
-      DS2_TARGET: NPUB31666
-      DS2_MAX_BYTES: '1500000000'
-      DS2_PRIVATE: ${{ github.event.repository.private }}
-      DS2_BUILD: ${{ runner.temp }}/ds2-build
-
+    timeout-minutes: 15
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
 
-      - name: DS2 Master Engine
-        id: master
+      - name: Prepare and check Studio
         run: |
+          mkdir -p studio-dist output
           python3 - <<'PY'
-          import os
-          import json
-          import hashlib
-          import subprocess
           from pathlib import Path
+          import re, zipfile
+          source = Path('studio/index.html')
+          if not source.is_file():
+              source = Path('index.html')
+          if not source.is_file() or source.is_symlink():
+              raise SystemExit('Add the Studio index.html to studio/')
+          html = source.read_text(encoding='utf-8')
+          required = ['DS2 Physics Studio','ds2.physics.bridge/1','NPUB31666',
+                      'manifest.json','model.glb','colliders.json','hitboxes.json',
+                      'hurtboxes.json','dependencies.json','guardian']
+          missing = [x for x in required if x.lower() not in html.lower()]
+          if missing:
+              raise SystemExit('Missing Studio markers: '+str(missing))
+          scripts = re.findall(r'<script\b[^>]*type=[\"\']module[\"\'][^>]*>(.*?)</script>',html,re.S|re.I)
+          if not scripts:
+              raise SystemExit('No module script found')
+          for i, script in enumerate(scripts):
+              Path(f'output/module-{i}.mjs').write_text(script,encoding='utf-8')
+          Path('studio-dist/index.html').write_text(html,encoding='utf-8')
+          with zipfile.ZipFile('output/DS2-Physics-Studio.zip','w',zipfile.ZIP_DEFLATED) as z:
+              z.write('studio-dist/index.html','index.html')
+          with zipfile.ZipFile('output/DS2-Physics-Studio.zip') as z:
+              if z.namelist()!=['index.html'] or z.testzip() is not None:
+                  raise SystemExit('Studio ZIP failed validation')
+          PY
+          for file in output/module-*.mjs; do node --check "$file"; done
+          echo 'Static checks passed; real browser tests remain necessary.'
 
-          root = Path.cwd()
-          build = Path(os.environ["DS2_BUILD"])
-          build.mkdir(parents=True, exist_ok=True)
+      - name: Save Studio ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: DS2-Physics-Studio
+          path: output/DS2-Physics-Studio.zip
+          if-no-files-found: error
+          retention-days: 30
 
-          report = {
-              "target": os.environ["DS2_TARGET"],
-              "status": "BLOCKED",
-              "stages": {},
-              "missing": [],
-              "errors": []
-          }
+      - name: Configure Pages
+        if: vars.DS2_PUBLISH_STUDIO == 'true'
+        uses: actions/configure-pages@v5
 
-          manifest = root / "input/project.json"
-          staging = build / "staging"
-          package = build / "AbyssOfFlame.pkg"
+      - name: Prepare Pages artifact
+        if: vars.DS2_PUBLISH_STUDIO == 'true'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: studio-dist
 
-          os.environ["DS2_MANIFEST"] = str(manifest)
-          os.environ["DS2_STAGING"] = str(staging)
-          os.environ["DS2_PACKAGE"] = str(package)
+  bridge:
+    name: Physics Bridge and Guardian
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
-          stages = [
-              "core",
-              "compatibility",
-              "resources",
-              "physics",
-              "world",
-              "gameplay",
-              "registry",
-              "linker",
-              "optimization",
-              "regression",
-              "native_audit"
-          ]
-
-          def save_report():
-              (build / "guardian-report.json").write_text(
-                  json.dumps(report, indent=2),
-                  encoding="utf-8"
-              )
-
-          def digest(path):
-              h = hashlib.sha256()
-              with path.open("rb") as f:
-                  for block in iter(
-                      lambda: f.read(1048576), b""
-                  ):
-                      h.update(block)
-              return h.hexdigest()
-
-          def safe_path(base, name):
-              p = base / name
-              if Path(name).is_absolute():
-                  raise RuntimeError("Absolute path rejected")
-              if ".." in Path(name).parts:
-                  raise RuntimeError("Unsafe path")
-              if not p.resolve().is_relative_to(base.resolve()):
-                  raise RuntimeError("Path outside workspace")
-              if p.is_symlink():
-                  raise RuntimeError("Symbolic link rejected")
-              return p
-
-          def run_stage(name):
-              script = root / "tools/stages" / f"{name}.py"
-              report["stages"][name] = "RUNNING"
-              save_report()
-
-              result = subprocess.run(
-                  ["python3", str(script)],
-                  cwd=root,
-                  timeout=1800
-              )
-
-              if result.returncode != 0:
-                  report["stages"][name] = "FAILED"
-                  raise RuntimeError(f"Stage failed: {name}")
-
-              report["stages"][name] = "COMPLETED"
-              save_report()
-
-          def inventory(folder):
-              result = {}
-              for p in sorted(folder.rglob("*")):
-                  if p.is_symlink():
-                      raise RuntimeError("Symbolic link in output")
-                  if p.is_file():
-                      if p.stat().st_size == 0:
-                          raise RuntimeError(f"Empty output: {p.name}")
-                      result[p.relative_to(folder).as_posix()] = {
-                          "bytes": p.stat().st_size,
-                          "sha256": digest(p)
-                      }
-              return result
-
-          try:
-              # 1. Protect original game resources
-              if os.environ["DS2_PRIVATE"] != "true":
-                  raise RuntimeError(
-                      "Set repository visibility to private"
-                  )
-
-              # 2. Load project manifest
-              if not manifest.is_file():
-                  report["missing"].append("input/project.json")
-                  raise RuntimeError("Project manifest missing")
-
-              project = json.loads(
-                  manifest.read_text(encoding="utf-8")
-              )
-
-              if project["target"] != os.environ["DS2_TARGET"]:
-                  raise RuntimeError("Incorrect PS3 target")
-
-              required = project["required_files"]
-              expected = project["install_files"]
-
-              if not required or not expected:
-                  raise RuntimeError("Incomplete project manifest")
-
-              if len(expected) != len(set(expected)):
-                  raise RuntimeError("Duplicate install paths")
-
-              # 3. Inspect input resources
-              report["input_files"] = {}
-
-              for name in required:
-                  p = safe_path(root, name)
-
-                  if not p.is_file() or p.stat().st_size == 0:
-                      report["missing"].append(name)
-                      continue
-
-                  report["input_files"][name] = {
-                      "bytes": p.stat().st_size,
-                      "sha256": digest(p)
-                  }
-
-              # 4. Check every specialized module
-              for name in stages + ["pkg", "verify_pkg"]:
-                  script = root / "tools/stages" / f"{name}.py"
-
-                  if not script.is_file():
-                      report["missing"].append(
-                          str(script.relative_to(root))
-                      )
-
-              if report["missing"]:
-                  raise RuntimeError(
-                      "Required files or modules are missing"
-                  )
-
-              # 5. Execute all production stages
-              for name in stages:
-                  run_stage(name)
-
-              # 6. Final Guardian audit
-              actual = inventory(staging)
-
-              missing = set(expected) - set(actual)
-              unexpected = set(actual) - set(expected)
-
-              if missing or unexpected:
-                  report["missing"].extend(sorted(missing))
-                  report["unexpected"] = sorted(unexpected)
-                  raise RuntimeError("Install inventory mismatch")
-
-              report["install_inventory"] = actual
-              save_report()
-
-              # 7. Package only after approval
-              run_stage("pkg")
-
-              if not package.is_file():
-                  raise RuntimeError("PKG was not generated")
-
-              size = package.stat().st_size
-              maximum = int(os.environ["DS2_MAX_BYTES"])
-
-              if size == 0 or size > maximum:
-                  raise RuntimeError("Invalid PKG size")
-
-              # 8. Verify the finished package
-              run_stage("verify_pkg")
-
-              if inventory(staging) != actual:
-                  raise RuntimeError(
-                      "Install files changed after final audit"
-                  )
-
-              if not package.is_file():
-                  raise RuntimeError("PKG missing after verification")
-
-              size = package.stat().st_size
-
-              if not 0 < size <= maximum:
-                  raise RuntimeError("Final package size rejected")
-
-              report["package"] = {
-                  "bytes": size,
-                  "sha256": digest(package)
-              }
-
-              report["status"] = "READY_FOR_PS3_TEST"
-
-              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-                  f.write("ready=true\n")
-
-          except Exception as error:
-              report["status"] = "BLOCKED"
-              report["errors"].append(str(error))
-
-              if package.exists():
-                  package.unlink()
-
-              raise
-
-          finally:
-              save_report()
+      - name: Validate resources and run regression tests
+        run: |
+          mkdir -p reports
+          python3 - <<'PY'
+          import hashlib, json, math, os, re, stat, struct, zipfile, tempfile
+          from pathlib import Path
+          
+          TARGET = 'NPUB31666'
+          LIMIT = 64 * 1024**2
+          MAX_TOTAL = 128 * 1024**2
+          MAX_PKG = 1_500_000_000
+          REQUIRED = {'model.glb','skeleton.json','colliders.json','hitboxes.json',
+                      'hurtboxes.json','physics.json','animations.json',
+                      'dependencies.json','validation.json'}
+          MODULES = ('core compatibility resources physics_bridge geometry_validator '
+                     'physics_converter collision_validator physics_feedback physics world '
+                     'gameplay registry linker optimization regression native_audit pkg verify_pkg').split()
+          
+          def require(ok, message):
+              if not ok:
+                  raise ValueError(message)
+          
+          def valid_id(x):
+              return isinstance(x, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', x) is not None
+          
+          def number(x):
+              return type(x) in (int, float) and math.isfinite(x)
+          
+          def vector(x, n):
+              return isinstance(x, list) and len(x) == n and all(map(number, x))
+          
+          def decode(data):
+              def pairs(items):
+                  out = {}
+                  for k, v in items:
+                      require(k not in out, 'Duplicate JSON key: ' + k)
+                      out[k] = v
+                  return out
+              def invalid(value):
+                  raise ValueError('Non-finite JSON: ' + value)
+              return json.loads(data, object_pairs_hook=pairs, parse_constant=invalid)
+          
+          def sha(data):
+              return hashlib.sha256(data).hexdigest()
+          
+          def glb(data):
+              require(len(data) >= 20, 'Truncated GLB')
+              magic, version, size = struct.unpack_from('<4sII', data)
+              require(magic == b'glTF' and version == 2 and size == len(data), 'Invalid GLB header')
+              chunks = []
+              pos = 12
+              while pos < len(data):
+                  require(pos + 8 <= len(data), 'Truncated GLB chunk')
+                  length, kind = struct.unpack_from('<II', data, pos)
+                  pos += 8
+                  require(length % 4 == 0 and pos + length <= len(data), 'Invalid GLB chunk size')
+                  chunks.append((kind, data[pos:pos+length]))
+                  pos += length
+              require(chunks and chunks[0][0] == 0x4E4F534A, 'Missing GLB JSON')
+              require(len(chunks) <= 2 and (len(chunks) == 1 or chunks[1][0] == 0x004E4942), 'Unexpected GLB chunks')
+              doc = decode(chunks[0][1])
+              require(doc.get('asset', {}).get('version') == '2.0', 'Invalid glTF version')
+              meshes = doc.get('meshes', [])
+              require(isinstance(meshes, list) and meshes, 'No meshes')
+              buffers = doc.get('buffers', [])
+              require(len(buffers) == 1 and 'uri' not in buffers[0] and len(chunks) == 2, 'Missing embedded GLB buffer')
+              size = buffers[0]['byteLength']
+              require(type(size) is int and 0 < size <= len(chunks[1][1]) <= size+3, 'Invalid GLB buffer size')
+              views = doc.get('bufferViews', [])
+              for v in views:
+                  start, length = v.get('byteOffset', 0), v['byteLength']
+                  require(v['buffer'] == 0 and type(start) is int and type(length) is int and 0 <= start and 0 < length and start+length <= size, 'Invalid bufferView')
+              for image in doc.get('images', []):
+                  require('uri' not in image and type(image.get('bufferView')) is int and 0 <= image['bufferView'] < len(views), 'External or invalid image')
+              acc = doc.get('accessors', [])
+              for m in meshes:
+                  require(m.get('primitives'), 'Mesh without primitives')
+                  for p in m['primitives']:
+                      a = p.get('attributes', {}).get('POSITION')
+                      require(type(a) is int and 0 <= a < len(acc) and acc[a].get('type') == 'VEC3' and type(acc[a].get('count')) is int and acc[a]['count'] > 0, 'Invalid POSITION accessor')
+              return len(meshes)
+          
+          def inspect(path):
+              require(path.is_file() and not path.is_symlink(), 'Invalid resource path')
+              require(path.stat().st_size <= MAX_TOTAL + 2*1024*1024, 'ZIP exceeds input budget')
+              with zipfile.ZipFile(path) as z:
+                  entries = z.infolist()
+                  names = [e.filename for e in entries]
+                  require(len(names) == len(set(names)), 'Duplicate ZIP entries')
+                  require(set(names) == REQUIRED | {'manifest.json'}, 'ZIP inventory mismatch')
+                  require(sum(e.file_size for e in entries) <= MAX_TOTAL + 1024*1024, 'ZIP extraction budget exceeded')
+                  for e in entries:
+                      require(not e.is_dir() and not stat.S_ISLNK(e.external_attr >> 16), 'Invalid ZIP entry')
+                      require(not (e.flag_bits & 1) and e.file_size <= (1024*1024 if e.filename == 'manifest.json' else LIMIT), 'Encrypted or oversized entry')
+                  files = {n: z.read(n) for n in names}
+              manifest = decode(files['manifest.json'])
+              for k, v in {'schema':'ds2.physics.bridge/1','target':TARGET,
+                           'status':'INTERMEDIATE_NOT_PS3_READY','coordinate_space':'model-root',
+                           'joint_binding':'reference-only','native_conversion_required':True}.items():
+                  require(manifest.get(k) == v, 'Unsupported manifest field: '+k)
+              asset = manifest['asset']
+              require(valid_id(asset), 'Invalid asset ID')
+              require(set(manifest['files']) == REQUIRED, 'Manifest inventory mismatch')
+              for n in REQUIRED:
+                  data, expected = files[n], manifest['files'][n]
+                  require(type(expected['bytes']) is int and len(data) == expected['bytes'] and sha(data) == expected['sha256'], 'Integrity mismatch: '+n)
+              meshes = glb(files['model.glb'])
+              bones = decode(files['skeleton.json'])
+              require(isinstance(bones, list), 'Invalid skeleton list')
+              parents = {}
+              for b in bones:
+                  bid = b['id']
+                  require(valid_id(bid) and bid not in parents, 'Invalid or duplicate joint')
+                  parents[bid] = b.get('parent')
+                  require(vector(b['position'],3) and vector(b['rotation'],4) and vector(b['scale'],3), 'Invalid joint transform')
+                  require(abs(sum(x*x for x in b['rotation'])-1) < .01, 'Invalid joint quaternion')
+              for bid, parent in parents.items():
+                  seen = {bid}
+                  while parent is not None:
+                      require(isinstance(parent, str) and parent in parents and parent not in seen, 'Missing or cyclic joint parent')
+                      seen.add(parent)
+                      parent = parents[parent]
+              collision_ids = set()
+              warnings = []
+              for name, role in [('colliders.json','collider'),('hitboxes.json','hitbox'),('hurtboxes.json','hurtbox')]:
+                  objects = decode(files[name])
+                  require(isinstance(objects,list), 'Invalid collision list')
+                  for item in objects:
+                      cid, kind = item['id'], item['type']
+                      require(valid_id(cid) and cid not in collision_ids, 'Invalid or duplicate collision ID')
+                      collision_ids.add(cid)
+                      require(item['role'] == role and kind in ('box','sphere','capsule','convex','mesh'), 'Invalid collision role or shape')
+                      require(all(vector(item[k],3) for k in ('position','rotation','size')) and all(x>0 for x in item['size']), 'Invalid collider transform')
+                      joint = item.get('joint')
+                      require(joint is None or (isinstance(joint,str) and joint in parents), 'Unknown collider joint')
+                      x,y,z = item['size']
+                      if kind == 'sphere':
+                          require(math.isclose(x,y) and math.isclose(x,z), 'Unequal sphere dimensions')
+                      if kind == 'capsule':
+                          require(math.isclose(x,z) and y>=x, 'Invalid capsule dimensions')
+                      if kind in ('convex','mesh'):
+                          v = item['vertices']
+                          require(isinstance(v,list) and 9 <= len(v) <= 600000 and len(v)%3==0 and vector(v,len(v)), 'Invalid collider vertices')
+                          if kind == 'mesh':
+                              ix = item['indices']
+                              require(isinstance(ix,list) and len(ix)>=3 and len(ix)%3==0 and all(type(i) is int and 0<=i<len(v)//3 for i in ix), 'Invalid triangle indices')
+                              if role == 'collider':
+                                  warnings.append(cid+': mesh collision requires static/native review')
+                          else:
+                              require(len(v)>=12 and len(v)%9==0, 'Invalid convex triangle geometry')
+              require(0 < len(collision_ids) <= 128, 'Invalid number of collision objects')
+              p = decode(files['physics.json'])
+              require(all(number(p[k]) for k in ('gravity','mass','friction','restitution')), 'Non-finite physics settings')
+              require(p['gravity']>=0 and p['mass']>0 and p['friction']>=0 and 0<=p['restitution']<=1, 'Invalid physics settings')
+              anim = decode(files['animations.json'])
+              require(isinstance(anim,list) and all(isinstance(a['name'],str) and number(a['duration']) and a['duration']>=0 for a in anim), 'Invalid animation metadata')
+              check = decode(files['validation.json'])
+              require(isinstance(check.get('errors'),list) and not check['errors'], 'Studio validation failed')
+              deps = decode(files['dependencies.json'])['requires']
+              require(isinstance(deps,list) and all(valid_id(d) and d!=asset for d in deps) and len(deps)==len(set(deps)), 'Invalid dependencies')
+              return {'asset':asset,'source':str(path),'meshes':meshes,'joints':len(bones),
+                      'collisions':len(collision_ids),'dependencies':deps,'warnings':warnings,
+                      'status':'INTERMEDIATE_VALIDATED'}
+          
+          def resolve(resources):
+              errors = []
+              ids = {}
+              for r in resources:
+                  key = r['asset'].casefold()
+                  if key in ids:
+                      errors.append({'asset':r['asset'],'error':'Duplicate asset ID (case-insensitive)'})
+                  ids[key] = r['asset']
+              exact = {r['asset'] for r in resources}
+              for r in resources:
+                  for d in r['dependencies']:
+                      if d not in exact:
+                          errors.append({'asset':r['asset'],'error':'Missing dependency: '+d})
+              return errors
+          
+          def self_test():
+              doc = {'asset':{'version':'2.0'},'buffers':[{'byteLength':36}],
+                     'bufferViews':[{'buffer':0,'byteLength':36}],
+                     'accessors':[{'bufferView':0,'componentType':5126,'count':3,'type':'VEC3'}],
+                     'meshes':[{'primitives':[{'attributes':{'POSITION':0}}]}]}
+              raw = json.dumps(doc).encode(); raw += b' '*((-len(raw))%4)
+              chunk = struct.pack('<II',len(raw),0x4E4F534A)+raw+struct.pack('<II',36,0x004E4942)+bytes(36)
+              model = struct.pack('<4sII',b'glTF',2,12+len(chunk))+chunk
+              def enc(x): return json.dumps(x).encode()
+              base = {'model.glb':model,'skeleton.json':b'[]','colliders.json':enc([{'id':'col_1','role':'collider','type':'box','position':[0,0,0],'rotation':[0,0,0],'size':[1,1,1],'joint':None}]),
+                      'hitboxes.json':b'[]','hurtboxes.json':b'[]','physics.json':enc({'mass':1,'gravity':9.81,'friction':.5,'restitution':.1}),
+                      'animations.json':b'[]','dependencies.json':b'{"requires":[]}', 'validation.json':b'{"errors":[],"warnings":[]}'}
+              passed = []
+              with tempfile.TemporaryDirectory() as tmp:
+                  def fixture(changes=None, corrupt=False, extra=False):
+                      files = dict(base); files.update(changes or {})
+                      manifest = {'schema':'ds2.physics.bridge/1','target':TARGET,'asset':'demo','status':'INTERMEDIATE_NOT_PS3_READY','coordinate_space':'model-root','joint_binding':'reference-only','native_conversion_required':True,'files':{n:{'bytes':len(v),'sha256':sha(v)} for n,v in files.items()}}
+                      if corrupt: manifest['files']['model.glb']['sha256']='0'*64
+                      path=Path(tmp)/'fixture.zip'
+                      with zipfile.ZipFile(path,'w') as z:
+                          for n,v in files.items(): z.writestr(n,v)
+                          z.writestr('manifest.json',enc(manifest))
+                          if extra: z.writestr('../outside',b'x')
+                      return path
+                  def reject(label, path):
+                      try: inspect(path)
+                      except (ValueError,KeyError,TypeError,zipfile.BadZipFile): passed.append(label)
+                      else: raise AssertionError('Expected rejection: '+label)
+                  good=inspect(fixture()); passed.append('valid synthetic bridge')
+                  reject('bad hash',fixture(corrupt=True))
+                  reject('unexpected path',fixture(extra=True))
+                  reject('invalid GLB',fixture({'model.glb':b'bad'}))
+                  reject('empty collision',fixture({'colliders.json':b'[]'}))
+                  reject('non-finite physics',fixture({'physics.json':b'{"mass":NaN}'}))
+                  reject('cyclic skeleton',fixture({'skeleton.json':enc([{'id':'j','parent':'j','position':[0,0,0],'rotation':[0,0,0,1],'scale':[1,1,1]}])}))
+                  reject('studio error',fixture({'validation.json':b'{"errors":["bad"]}'}))
+                  dep=inspect(fixture({'dependencies.json':b'{"requires":["other"]}'}))
+                  require(bool(resolve([dep])),'Missing dependency not detected'); passed.append('missing dependency')
+                  require(bool(resolve([good,good])),'Duplicate asset not detected'); passed.append('duplicate asset')
+                  require(not resolve([good]),'Unexpected dependency error'); passed.append('clean dependency inventory')
+              return passed
+          
+          def main():
+              report = {'engine':'2.1-alpha','target':TARGET,'status':'WAITING_FOR_RESOURCES','pkg_status':'BLOCKED','max_pkg_bytes':MAX_PKG,'resources':[],'errors':[],'warnings':['Native PS3 conversion, installation and memory budget are not validated.','PKG generation is disabled in this alpha.'],'missing_modules':[]}
+              output=Path('reports/guardian-report.json'); output.parent.mkdir(exist_ok=True)
+              try:
+                  report['self_tests']=self_test()
+                  if os.environ.get('DS2_PRIVATE') == 'false' and any(p.name in {'GameData.bdt','DlcData.bdt','GameData.bhd.edat','regulation.bnd.dcx','regulation_v100.bnd.dcx','EBOOT.BIN'} for p in Path('.').rglob('*') if p.is_file() and '.git' not in p.parts):
+                      report['errors'].append({'error':'Original game resources detected in a public repository. Remove them from public hosting; use private/local storage.'})
+                  for path in sorted(Path('.').rglob('*.ds2physics.zip')):
+                      if '.git' in path.parts or path.parts[0] in ('reports','studio-dist','output'): continue
+                      try: report['resources'].append(inspect(path))
+                      except Exception as e: report['errors'].append({'file':str(path),'error':str(e)})
+                  report['errors'].extend(resolve(report['resources']))
+                  report['missing_modules']=[f'tools/stages/{m}.py' for m in MODULES if not Path(f'tools/stages/{m}.py').is_file()]
+                  if report['errors']: report['status']='VALIDATION_FAILED'
+                  elif report['resources']: report['status']='INTERMEDIATE_VALIDATED'
+              except Exception as e:
+                  report['errors'].append({'error':str(e)}); report['status']='VALIDATION_FAILED'
+              finally:
+                  output.write_text(json.dumps(report,indent=2,ensure_ascii=False),encoding='utf-8')
+                  print(json.dumps(report,indent=2,ensure_ascii=False))
+              return int(bool(report['errors']))
+          
+          if __name__ == '__main__':
+              raise SystemExit(main())
           PY
 
-      - name: Upload Guardian Report
+      - name: Save Guardian report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: DS2-Guardian-Report
-          path: ${{ runner.temp }}/ds2-build/guardian-report.json
-          if-no-files-found: warn
+          path: reports/guardian-report.json
+          if-no-files-found: error
           retention-days: 30
 
-      - name: Upload Approved PKG
-        if: success() && steps.master.outputs.ready == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: AbyssOfFlame-PS3
-          path: ${{ runner.temp }}/ds2-build/AbyssOfFlame.pkg
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 30
+  deploy:
+    name: Publish Physics Studio
+    needs: studio
+    if: vars.DS2_PUBLISH_STUDIO == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy Studio
+        id: deployment
+        uses: actions/deploy-pages@v4
