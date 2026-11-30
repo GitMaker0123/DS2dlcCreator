@@ -1,4 +1,4 @@
-name: DS2 Master Engine 2.1 Alpha
+name: DS2 Master Engine 2.3 Alpha
 
 on:
   workflow_dispatch:
@@ -29,44 +29,155 @@ jobs:
 
       - name: Prepare and check Studio
         run: |
-          mkdir -p studio-dist output
           python3 - <<'PY'
           from pathlib import Path
-          import re, zipfile
-          source = Path('studio/index.html')
-          if not source.is_file():
-              source = Path('index.html')
-          if not source.is_file() or source.is_symlink():
-              raise SystemExit('Add the Studio index.html to studio/')
-          html = source.read_text(encoding='utf-8')
-          required = ['DS2 Physics Studio','ds2.physics.bridge/1','NPUB31666',
-                      'manifest.json','model.glb','colliders.json','hitboxes.json',
-                      'hurtboxes.json','dependencies.json','guardian']
-          missing = [x for x in required if x.lower() not in html.lower()]
-          if missing:
-              raise SystemExit('Missing Studio markers: '+str(missing))
-          scripts = re.findall(r'<script\b[^>]*type=[\"\']module[\"\'][^>]*>(.*?)</script>',html,re.S|re.I)
-          if not scripts:
-              raise SystemExit('No module script found')
-          for i, script in enumerate(scripts):
-              Path(f'output/module-{i}.mjs').write_text(script,encoding='utf-8')
-          Path('studio-dist/index.html').write_text(html,encoding='utf-8')
-          with zipfile.ZipFile('output/DS2-Physics-Studio.zip','w',zipfile.ZIP_DEFLATED) as z:
-              z.write('studio-dist/index.html','index.html')
-          with zipfile.ZipFile('output/DS2-Physics-Studio.zip') as z:
-              if z.namelist()!=['index.html'] or z.testzip() is not None:
-                  raise SystemExit('Studio ZIP failed validation')
+          import zipfile, re, hashlib, stat, json, subprocess, tempfile
+          MAX=2*1024*1024
+
+          def inspect_html(data):
+              if len(data)>MAX: raise ValueError('Studio HTML too large')
+              html=data.decode('utf-8')
+              required=['DS2 Physics Studio','ds2.physics.bridge/1','NPUB31666','manifest.json','model.glb','colliders.json','hitboxes.json','hurtboxes.json','dependencies.json','guardian']
+              missing=[x for x in required if x.lower() not in html.lower()]
+              if missing: raise ValueError('Missing Studio markers: '+str(missing))
+              version=re.search(r'Alpha\s+(\d+)\.(\d+)\.(\d+)',html,re.I)
+              if not version: raise ValueError('Studio version not found')
+              scripts=re.findall(r'<script\b[^>]*type=["\']module["\'][^>]*>(.*?)</script>',html,re.S|re.I)
+              if not scripts: raise ValueError('Missing JavaScript module')
+              return tuple(map(int,version.groups())),scripts
+
+          def read_zip(p):
+              if p.is_symlink() or p.stat().st_size>MAX: raise ValueError('Unsafe Studio ZIP')
+              with zipfile.ZipFile(p) as z:
+                  entries=z.infolist()
+                  if not 1<=len(entries)<=10: raise ValueError('Studio ZIP inventory unexpected')
+                  names=set(); files=[]
+                  for e in entries:
+                      n=e.filename; parts=n.rstrip('/').split('/')
+                      if n in names or '\\' in n or any(x in ('','.','..') for x in parts) or stat.S_ISLNK(e.external_attr>>16) or e.flag_bits&1: raise ValueError('Unsafe Studio ZIP entry')
+                      names.add(n)
+                      if not e.is_dir(): files.append(e)
+                  if len(files)!=1 or files[0].filename.split('/')[-1]!='index.html' or files[0].file_size>MAX: raise ValueError('Expected one Studio index.html')
+                  return z.read(files[0])
+
+          def select(root):
+              candidates=[]
+              for p in [root/'studio/index.html',root/'index.html']:
+                  if p.is_file():
+                      if p.is_symlink() or p.stat().st_size>MAX: raise ValueError('Unsafe Studio HTML')
+                      data=p.read_bytes(); version,_=inspect_html(data); candidates.append((version,str(p),data))
+              for folder in [root,root/'studio']:
+                  if folder.is_symlink(): raise ValueError('Unsafe Studio folder')
+                  for p in sorted(folder.glob('DS2-Physics-Studio*.zip')):
+                      data=read_zip(p); version,_=inspect_html(data); candidates.append((version,str(p),data))
+              if not candidates: raise ValueError('Upload DS2-Physics-Studio-Alpha-*.zip to repository root or studio/')
+              version=max(c[0] for c in candidates); top=[c for c in candidates if c[0]==version]
+              if len({hashlib.sha256(c[2]).digest() for c in top})!=1: raise ValueError('Different files with same Studio version; remove outdated duplicate')
+              return top[0]
+
+          def tests():
+              fixture=b'<html>DS2 Physics Studio Alpha 1.2.0 ds2.physics.bridge/1 NPUB31666 manifest.json model.glb colliders.json hitboxes.json hurtboxes.json dependencies.json guardian<script type="module">const a=1;</script></html>'
+              passed=[]
+              with tempfile.TemporaryDirectory() as t:
+                  root=Path(t); (root/'studio').mkdir(); old=fixture.replace(b'1.2.0',b'1.1.0')
+                  def reject(label, fn):
+                      try: fn()
+                      except (ValueError,zipfile.BadZipFile): passed.append(label)
+                      else: raise AssertionError(label)
+                  reject('no source',lambda:select(root))
+                  (root/'index.html').write_bytes(old); assert select(root)[0]==(1,1,0); passed.append('root HTML')
+                  p=root/'DS2-Physics-Studio-Alpha-1.2.0.zip'
+                  with zipfile.ZipFile(p,'w') as z:z.writestr('nested/index.html',fixture)
+                  assert select(root)[0]==(1,2,0); passed.append('ZIP nested and newer than HTML')
+                  (root/'studio/index.html').write_bytes(fixture); assert select(root)[0]==(1,2,0); passed.append('identical duplicate version')
+                  (root/'studio/index.html').write_bytes(fixture+b' ');reject('different same version',lambda:select(root))
+                  (root/'studio/index.html').unlink()
+                  with zipfile.ZipFile(p,'w') as z:z.writestr('../index.html',fixture)
+                  reject('ZIP traversal',lambda:select(root))
+                  with zipfile.ZipFile(p,'w') as z:z.writestr('index.html',fixture);z.writestr('other.js','x')
+                  reject('ZIP extra content',lambda:select(root))
+              return passed
+
+          if __name__=='__main__':
+              passed=tests(); print('Studio importer:',passed)
+              v,source,data=select(Path('.')); print('Selected Studio:',source,v)
+              out=Path('output'); out.mkdir(exist_ok=True); dist=Path('studio-dist'); dist.mkdir(exist_ok=True)
+              for i,script in enumerate(inspect_html(data)[1]):
+                  p=out/f'module-{i}.mjs';p.write_text(script);subprocess.run(['node','--check',str(p)],check=True)
+              (dist/'index.html').write_bytes(data)
+              with zipfile.ZipFile(out/'DS2-Physics-Studio.zip','w',zipfile.ZIP_DEFLATED) as z:z.write(dist/'index.html','index.html')
+              with zipfile.ZipFile(out/'DS2-Physics-Studio.zip') as z: assert z.testzip() is None and z.read('index.html')==data
+              (out/'studio-report.json').write_text(json.dumps({'version':v,'source':source,'sha256':hashlib.sha256(data).hexdigest(),'tests':passed,'syntax':'passed'},indent=2))
           PY
-          for file in output/module-*.mjs; do node --check "$file"; done
-          echo 'Static checks passed; real browser tests remain necessary.'
 
       - name: Save Studio ZIP
         uses: actions/upload-artifact@v4
         with:
           name: DS2-Physics-Studio
-          path: output/DS2-Physics-Studio.zip
+          path: |
+            output/DS2-Physics-Studio.zip
+            output/studio-report.json
           if-no-files-found: error
           retention-days: 30
+
+      - name: Browser integration test
+        if: vars.DS2_BROWSER_TEST == 'true' || vars.DS2_PUBLISH_STUDIO == 'true'
+        run: |
+          npm install --no-save --no-package-lock playwright@1.51.1
+          npx playwright install --with-deps chromium
+          python3 -m http.server 8765 --bind 127.0.0.1 --directory studio-dist > /tmp/ds2-http.log 2>&1 &
+          cat > ds2-browser-test.cjs <<'JS'
+          const {chromium}=require('playwright');
+          const assert=require('node:assert/strict');
+          (async()=>{
+            const browser=await chromium.launch({headless:true,args:['--enable-unsafe-swiftshader','--use-gl=angle','--use-angle=swiftshader']});
+            try {
+              const page=await browser.newPage({viewport:{width:412,height:915},acceptDownloads:true});
+              page.on('pageerror',e=>console.error('Browser error:',e.message));
+              await page.goto('http://127.0.0.1:8765/',{waitUntil:'domcontentloaded'});
+              await page.waitForFunction(()=>document.querySelector('#log').textContent.includes('Studio inicializado'),{},{timeout:60000});
+              await page.locator('#demo').click();
+              await page.waitForFunction(()=>document.querySelector('#stats').textContent.includes('triângulos'));
+              for(const shape of ['box','sphere','capsule','convex','mesh']) {
+                await page.locator('#shape').selectOption(shape);
+                await page.locator('#auto').click();
+                await page.waitForFunction(()=>document.querySelector('#log').textContent.includes('colisores adicionados'));
+              }
+              assert.equal(await page.locator('#objects button').count(),5);
+              await page.locator('#validate').click();
+              assert.match(await page.locator('#log').textContent(),/APROVADA/);
+              const downloadPromise=page.waitForEvent('download',{timeout:60000});
+              await page.locator('#export').click();
+              const download=await downloadPromise;await download.saveAs('/tmp/demo.ds2physics.zip');
+              if(await page.locator('#reopen').count()) {
+                await page.locator('#reopen').setInputFiles('/tmp/demo.ds2physics.zip');
+                await page.waitForFunction(()=>document.querySelector('#log').textContent.includes('Projeto reaberto'),{},{timeout:60000});
+                assert.equal(await page.locator('#objects button').count(),5);
+              }
+              await page.locator('#clear').click();
+              await page.locator('#shape').selectOption('box');
+              await page.locator('#auto').click();
+              await page.locator('#simulate').click();
+              await page.waitForFunction(()=>document.querySelector('#log').textContent.includes('Simulação ativa'),{},{timeout:60000});
+              await page.locator('#stop').click();
+              assert.match(await page.locator('#log').textContent(),/encerrada/);
+              console.log('Browser smoke: passed');
+            } finally {await browser.close()}
+          })().catch(e=>{console.error(e);process.exit(1)});
+          JS
+          node ds2-browser-test.cjs
+          python3 - <<'PY'
+          import zipfile,json,hashlib
+          with zipfile.ZipFile('/tmp/demo.ds2physics.zip') as z:
+              assert z.testzip() is None
+              m=json.loads(z.read('manifest.json'))
+              assert m['target']=='NPUB31666' and m['native_conversion_required'] is True
+              assert set(z.namelist())==set(m['files'])|{'manifest.json'}
+              for n,v in m['files'].items():
+                  data=z.read(n)
+                  assert len(data)==v['bytes'] and hashlib.sha256(data).hexdigest()==v['sha256']
+          print('Browser-generated ZIP and manifest verified')
+          PY
 
       - name: Configure Pages
         if: vars.DS2_PUBLISH_STUDIO == 'true'
@@ -89,11 +200,10 @@ jobs:
 
       - name: Validate resources and run regression tests
         run: |
-          mkdir -p reports
           python3 - <<'PY'
-          import hashlib, json, math, os, re, stat, struct, zipfile, tempfile
+          import hashlib, json, math, os, re, stat, struct, zipfile, tempfile, zlib
           from pathlib import Path
-          
+
           TARGET = 'NPUB31666'
           LIMIT = 64 * 1024**2
           MAX_TOTAL = 128 * 1024**2
@@ -104,20 +214,20 @@ jobs:
           MODULES = ('core compatibility resources physics_bridge geometry_validator '
                      'physics_converter collision_validator physics_feedback physics world '
                      'gameplay registry linker optimization regression native_audit pkg verify_pkg').split()
-          
+
           def require(ok, message):
               if not ok:
                   raise ValueError(message)
-          
+
           def valid_id(x):
-              return isinstance(x, str) and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', x) is not None
-          
+              return isinstance(x, str) and len(x) <= 80 and re.fullmatch(r'[A-Za-z0-9_-]+(?:#[0-9]{1,12})?', x) is not None
+
           def number(x):
               return type(x) in (int, float) and math.isfinite(x)
-          
+
           def vector(x, n):
               return isinstance(x, list) and len(x) == n and all(map(number, x))
-          
+
           def decode(data):
               def pairs(items):
                   out = {}
@@ -128,10 +238,10 @@ jobs:
               def invalid(value):
                   raise ValueError('Non-finite JSON: ' + value)
               return json.loads(data, object_pairs_hook=pairs, parse_constant=invalid)
-          
+
           def sha(data):
               return hashlib.sha256(data).hexdigest()
-          
+
           def glb(data):
               require(len(data) >= 20, 'Truncated GLB')
               magic, version, size = struct.unpack_from('<4sII', data)
@@ -162,13 +272,40 @@ jobs:
               for image in doc.get('images', []):
                   require('uri' not in image and type(image.get('bufferView')) is int and 0 <= image['bufferView'] < len(views), 'External or invalid image')
               acc = doc.get('accessors', [])
+              # Restricted embedded GLB subset: no sparse or compressed accessors.
+              widths={5120:1,5121:1,5122:2,5123:2,5125:4,5126:4}
+              dimensions={'SCALAR':1,'VEC2':2,'VEC3':3,'VEC4':4,'MAT4':16}
+              budget=0
+              for a in acc:
+                  require('sparse' not in a, 'Sparse accessor not supported by Guardian')
+                  v=a.get('bufferView'); ct=a.get('componentType'); t=a.get('type'); count=a.get('count'); off=a.get('byteOffset',0)
+                  require(type(v) is int and 0<=v<len(views) and ct in widths and t in dimensions and type(count) is int and count>0 and type(off) is int and off>=0, 'Invalid accessor metadata')
+                  budget+=count*dimensions[t]
+                  require(budget<=10_000_000, 'Accessor processing budget exceeded')
+                  element=widths[ct]*dimensions[t]; view=views[v]; stride=view.get('byteStride',element)
+                  require(type(stride) is int and stride>=element and stride%widths[ct]==0 and off%widths[ct]==0 and (view.get('byteOffset',0)+off)%widths[ct]==0 and off+(count-1)*stride+element<=view['byteLength'], 'Accessor exceeds bufferView or alignment')
+              def accessor_values(index):
+                  a=acc[index]; v=views[a['bufferView']]; ct=a['componentType']; n=dimensions[a['type']]; fmt='<'+{5120:'b',5121:'B',5122:'h',5123:'H',5125:'I',5126:'f'}[ct]*n
+                  start=v.get('byteOffset',0)+a.get('byteOffset',0); stride=v.get('byteStride',struct.calcsize(fmt))
+                  for i in range(a['count']): yield struct.unpack_from(fmt,chunks[1][1],start+i*stride)
               for m in meshes:
                   require(m.get('primitives'), 'Mesh without primitives')
                   for p in m['primitives']:
                       a = p.get('attributes', {}).get('POSITION')
                       require(type(a) is int and 0 <= a < len(acc) and acc[a].get('type') == 'VEC3' and type(acc[a].get('count')) is int and acc[a]['count'] > 0, 'Invalid POSITION accessor')
+                      require(acc[a]['componentType']==5126 and acc[a]['count']<=500000, 'Unsupported POSITION format or budget')
+                      require(all(all(number(x) for x in row) for row in accessor_values(a)), 'Non-finite POSITION data')
+                      require(p.get('mode',4)==4, 'Only triangle primitives supported')
+                      for semantic, index in p['attributes'].items():
+                          require(type(index) is int and 0<=index<len(acc) and acc[index]['count']==acc[a]['count'], 'Invalid vertex attribute: '+semantic)
+                      if 'indices' in p:
+                          i=p['indices']; require(type(i) is int and 0<=i<len(acc), 'Invalid index accessor')
+                          require(acc[i]['type']=='SCALAR' and acc[i]['componentType'] in (5121,5123,5125) and acc[i]['count']%3==0, 'Invalid index accessor type')
+                          require(all(row[0]<acc[a]['count'] for row in accessor_values(i)), 'Mesh index out of bounds')
+                      else: require(acc[a]['count']%3==0, 'Non-indexed triangle count invalid')
+
               return len(meshes)
-          
+
           def inspect(path):
               require(path.is_file() and not path.is_symlink(), 'Invalid resource path')
               require(path.stat().st_size <= MAX_TOTAL + 2*1024*1024, 'ZIP exceeds input budget')
@@ -176,23 +313,43 @@ jobs:
                   entries = z.infolist()
                   names = [e.filename for e in entries]
                   require(len(names) == len(set(names)), 'Duplicate ZIP entries')
-                  require(set(names) == REQUIRED | {'manifest.json'}, 'ZIP inventory mismatch')
+                  require('manifest.json' in names and len(names) in (10,11), 'ZIP inventory mismatch')
                   require(sum(e.file_size for e in entries) <= MAX_TOTAL + 1024*1024, 'ZIP extraction budget exceeded')
                   for e in entries:
                       require(not e.is_dir() and not stat.S_ISLNK(e.external_attr >> 16), 'Invalid ZIP entry')
                       require(not (e.flag_bits & 1) and e.file_size <= (1024*1024 if e.filename == 'manifest.json' else LIMIT), 'Encrypted or oversized entry')
                   files = {n: z.read(n) for n in names}
               manifest = decode(files['manifest.json'])
-              for k, v in {'schema':'ds2.physics.bridge/1','target':TARGET,
+              for k, v in {'target':TARGET,
                            'status':'INTERMEDIATE_NOT_PS3_READY','coordinate_space':'model-root',
                            'joint_binding':'reference-only','native_conversion_required':True}.items():
-                  require(manifest.get(k) == v, 'Unsupported manifest field: '+k)
+                  require(manifest.get(k) == v and type(manifest.get(k)) is type(v), 'Unsupported manifest field: '+k)
               asset = manifest['asset']
               require(valid_id(asset), 'Invalid asset ID')
-              require(set(manifest['files']) == REQUIRED, 'Manifest inventory mismatch')
-              for n in REQUIRED:
+              schema = manifest.get('schema')
+              require(schema in ('ds2.physics.bridge/1','ds2.physics.bridge/2'), 'Unsupported Bridge schema')
+              category = 'generic'
+              mapping = {n:n for n in REQUIRED}
+              if schema.endswith('/2'):
+                  mapping = {n:asset+('.glb' if n=='model.glb' else '.'+n) for n in REQUIRED}
+                  link_name = asset+'.links.json'
+                  expected_names = set(mapping.values()) | {link_name}
+              else:
+                  require('#' not in asset, 'Bridge 1 requires legacy asset ID')
+                  expected_names = set(mapping.values())
+              require(set(names) == expected_names | {'manifest.json'}, 'ZIP inventory mismatch')
+              require(set(manifest['files']) == expected_names, 'Manifest inventory mismatch')
+              for n in expected_names:
                   data, expected = files[n], manifest['files'][n]
                   require(type(expected['bytes']) is int and len(data) == expected['bytes'] and sha(data) == expected['sha256'], 'Integrity mismatch: '+n)
+              if schema.endswith('/2'):
+                  links = decode(files[link_name])
+                  require(links.get('schema') == 'ds2.physics.links/1' and links.get('asset') == asset, 'Invalid link identity')
+                  require(links.get('files') == mapping, 'Invalid link mapping')
+                  require('native_ids' in links and links['native_ids'] is None, 'Unverified native IDs')
+                  category = links.get('category')
+                  require(category in ('generic','weapon','shield','armor','enemy','invader','boss','area'), 'Invalid resource category')
+              files = {logical:files[physical] for logical,physical in mapping.items()}
               meshes = glb(files['model.glb'])
               bones = decode(files['skeleton.json'])
               require(isinstance(bones, list), 'Invalid skeleton list')
@@ -210,10 +367,12 @@ jobs:
                       seen.add(parent)
                       parent = parents[parent]
               collision_ids = set()
+              role_counts = {}
               warnings = []
               for name, role in [('colliders.json','collider'),('hitboxes.json','hitbox'),('hurtboxes.json','hurtbox')]:
                   objects = decode(files[name])
                   require(isinstance(objects,list), 'Invalid collision list')
+                  role_counts[role]=len(objects)
                   for item in objects:
                       cid, kind = item['id'], item['type']
                       require(valid_id(cid) and cid not in collision_ids, 'Invalid or duplicate collision ID')
@@ -238,6 +397,13 @@ jobs:
                           else:
                               require(len(v)>=12 and len(v)%9==0, 'Invalid convex triangle geometry')
               require(0 < len(collision_ids) <= 128, 'Invalid number of collision objects')
+              pending=[]
+              if category in ('boss','enemy','invader'):
+                  if not bones: pending.append('skeleton')
+                  for role in ('collider','hitbox','hurtbox'):
+                      if not role_counts.get(role): pending.append(role)
+              if category=='area' and not role_counts.get('collider'): pending.append('static collision')
+              if pending: warnings.append('Incomplete category requirements: '+', '.join(pending))
               p = decode(files['physics.json'])
               require(all(number(p[k]) for k in ('gravity','mass','friction','restitution')), 'Non-finite physics settings')
               require(p['gravity']>=0 and p['mass']>0 and p['friction']>=0 and 0<=p['restitution']<=1, 'Invalid physics settings')
@@ -246,11 +412,12 @@ jobs:
               check = decode(files['validation.json'])
               require(isinstance(check.get('errors'),list) and not check['errors'], 'Studio validation failed')
               deps = decode(files['dependencies.json'])['requires']
-              require(isinstance(deps,list) and all(valid_id(d) and d!=asset for d in deps) and len(deps)==len(set(deps)), 'Invalid dependencies')
+              require(isinstance(deps,list) and all(valid_id(d) and d.casefold()!=asset.casefold() for d in deps) and len(deps)==len({d.casefold() for d in deps}), 'Invalid dependencies')
               return {'asset':asset,'source':str(path),'meshes':meshes,'joints':len(bones),
                       'collisions':len(collision_ids),'dependencies':deps,'warnings':warnings,
+                      'bridge_schema':schema,'category':category,'pending_requirements':pending,'links':mapping,'native_ids':None,
                       'status':'INTERMEDIATE_VALIDATED'}
-          
+
           def resolve(resources):
               errors = []
               ids = {}
@@ -265,14 +432,14 @@ jobs:
                       if d not in exact:
                           errors.append({'asset':r['asset'],'error':'Missing dependency: '+d})
               return errors
-          
+
           def self_test():
               doc = {'asset':{'version':'2.0'},'buffers':[{'byteLength':36}],
                      'bufferViews':[{'buffer':0,'byteLength':36}],
                      'accessors':[{'bufferView':0,'componentType':5126,'count':3,'type':'VEC3'}],
                      'meshes':[{'primitives':[{'attributes':{'POSITION':0}}]}]}
               raw = json.dumps(doc).encode(); raw += b' '*((-len(raw))%4)
-              chunk = struct.pack('<II',len(raw),0x4E4F534A)+raw+struct.pack('<II',36,0x004E4942)+bytes(36)
+              chunk = struct.pack('<II',len(raw),0x4E4F534A)+raw+struct.pack('<II',36,0x004E4942)+struct.pack('<9f',0,0,0,1,0,0,0,1,0)
               model = struct.pack('<4sII',b'glTF',2,12+len(chunk))+chunk
               def enc(x): return json.dumps(x).encode()
               base = {'model.glb':model,'skeleton.json':b'[]','colliders.json':enc([{'id':'col_1','role':'collider','type':'box','position':[0,0,0],'rotation':[0,0,0],'size':[1,1,1],'joint':None}]),
@@ -280,10 +447,18 @@ jobs:
                       'animations.json':b'[]','dependencies.json':b'{"requires":[]}', 'validation.json':b'{"errors":[],"warnings":[]}'}
               passed = []
               with tempfile.TemporaryDirectory() as tmp:
-                  def fixture(changes=None, corrupt=False, extra=False):
+                  def fixture(changes=None, corrupt=False, extra=False, linked=False, bad_link=False, bad_id=False):
                       files = dict(base); files.update(changes or {})
                       manifest = {'schema':'ds2.physics.bridge/1','target':TARGET,'asset':'demo','status':'INTERMEDIATE_NOT_PS3_READY','coordinate_space':'model-root','joint_binding':'reference-only','native_conversion_required':True,'files':{n:{'bytes':len(v),'sha256':sha(v)} for n,v in files.items()}}
-                      if corrupt: manifest['files']['model.glb']['sha256']='0'*64
+                      if linked:
+                          asset='modeloID#012'
+                          mapping={n:asset+('.glb' if n=='model.glb' else '.'+n) for n in files}
+                          files={mapping[n]:v for n,v in files.items()}
+                          links={'schema':'ds2.physics.links/1','asset':'wrong' if bad_id else asset,'category':'boss','files':dict(mapping),'native_ids':None}
+                          if bad_link: links['files']['model.glb']='wrong.glb'
+                          files[asset+'.links.json']=enc(links)
+                          manifest.update(schema='ds2.physics.bridge/2',asset=asset,files={n:{'bytes':len(v),'sha256':sha(v)} for n,v in files.items()})
+                      if corrupt: manifest['files'][next(iter(files))]['sha256']='0'*64
                       path=Path(tmp)/'fixture.zip'
                       with zipfile.ZipFile(path,'w') as z:
                           for n,v in files.items(): z.writestr(n,v)
@@ -295,6 +470,18 @@ jobs:
                       except (ValueError,KeyError,TypeError,zipfile.BadZipFile): passed.append(label)
                       else: raise AssertionError('Expected rejection: '+label)
                   good=inspect(fixture()); passed.append('valid synthetic bridge')
+                  def modified_glb(change):
+                      import copy
+                      d=copy.deepcopy(doc); change(d)
+                      raw=json.dumps(d).encode(); raw+=b' '*((-len(raw))%4)
+                      payload=struct.pack('<II',len(raw),0x4E4F534A)+raw+struct.pack('<II',36,0x004E4942)+struct.pack('<9f',0,0,0,1,0,0,0,1,0)
+                      return struct.pack('<4sII',b'glTF',2,12+len(payload))+payload
+                  reject('accessor overflow',fixture({'model.glb':modified_glb(lambda d:d['accessors'][0].update(count=300))}))
+                  reject('invalid accessor offset',fixture({'model.glb':modified_glb(lambda d:d['accessors'][0].update(byteOffset=-1))}))
+                  reject('invalid attribute index',fixture({'model.glb':modified_glb(lambda d:d['meshes'][0]['primitives'][0]['attributes'].update(NORMAL=99))}))
+                  reject('unsupported primitive',fixture({'model.glb':modified_glb(lambda d:d['meshes'][0]['primitives'][0].update(mode=1))}))
+                  reject('case duplicate dependency',fixture({'dependencies.json':b'{"requires":["other","OTHER"]}'}))
+
                   reject('bad hash',fixture(corrupt=True))
                   reject('unexpected path',fixture(extra=True))
                   reject('invalid GLB',fixture({'model.glb':b'bad'}))
@@ -306,13 +493,89 @@ jobs:
                   require(bool(resolve([dep])),'Missing dependency not detected'); passed.append('missing dependency')
                   require(bool(resolve([good,good])),'Duplicate asset not detected'); passed.append('duplicate asset')
                   require(not resolve([good]),'Unexpected dependency error'); passed.append('clean dependency inventory')
+                  linked=inspect(fixture(linked=True)); require(linked['asset']=='modeloID#012' and linked['links']['model.glb']=='modeloID#012.glb','Wrong linked identity'); passed.append('Bridge 2 linked package')
+                  reject('incorrect linked path',fixture(linked=True,bad_link=True))
+                  reject('incorrect linked identity',fixture(linked=True,bad_id=True))
+                  reject('linked hash mismatch',fixture(linked=True,corrupt=True))
+                  dep2=inspect(fixture({'dependencies.json':b'{"requires":["modeloID#012"]}'})); require(not resolve([dep2,linked]),'Linked dependency not resolved'); passed.append('cross-version dependency')
               return passed
-          
+
+          def dcx_read(data):
+              # Narrow documented DCX/DFLT variant. Never decrypts or rewrites the original.
+              require(len(data)>=76 and data[:4]==b'DCX\0' and data[24:28]==b'DCS\0' and data[36:44]==b'DCP\0DFLT' and data[68:72]==b'DCA\0', 'Unsupported DCX header')
+              usize,csize=struct.unpack_from('>II',data,28)
+              require(0<usize<=64*1024**2 and csize==len(data)-76 and struct.unpack_from('>I',data,72)[0]==8,'Invalid DCX lengths')
+              d=zlib.decompressobj(); out=d.decompress(data[76:],usize+1)
+              require(len(out)==usize and d.eof and not d.unused_data and not d.unconsumed_tail,'Invalid DCX payload')
+              return out
+
+          def core_tests():
+              payload=b'BND4'+bytes(60); packed=zlib.compress(payload)
+              header=bytearray(76); header[:4]=b'DCX\0'; header[24:28]=b'DCS\0'; struct.pack_into('>II',header,28,len(payload),len(packed)); header[36:44]=b'DCP\0DFLT'; header[68:72]=b'DCA\0'; struct.pack_into('>I',header,72,8)
+              data=bytes(header)+packed
+              require(dcx_read(data)==payload,'DCX synthetic roundtrip failed')
+              tests=['DCX synthetic decode']
+              for label, bad in [('DCX truncated',data[:-1]),('DCX wrong compression',data[:40]+b'EDGE'+data[44:]),('DCX corrupt payload',data[:-1]+bytes([data[-1]^255]))]:
+                  try: dcx_read(bad)
+                  except (ValueError,zlib.error): tests.append(label)
+                  else: raise AssertionError(label)
+              return tests
+
+          def core_inventory():
+              # Private repo only; original data never published to Pages or artifacts.
+              result=[]
+              if os.environ.get('DS2_PRIVATE')!='true': return result
+              for p in sorted(Path('input').rglob('*')):
+                  if p.name not in {'regulation.bnd.dcx','regulation_v100.bnd.dcx','PARAM.SFO','DlcData.bhd','GameData.bhd.edat'} or not p.is_file(): continue
+                  require(not p.is_symlink() and p.stat().st_size<=16*1024**2,'Unsafe core sample')
+                  data=p.read_bytes(); item={'name':p.name,'bytes':len(data),'sha256':sha(data),'header':data[:8].hex(),'native_verified':False}
+                  if p.name.endswith('.dcx'):
+                      raw=dcx_read(data); require(raw.startswith(b'BND4'),'Expected BND4 payload'); item['decompressed_bytes']=len(raw); item['container']='BND4'
+                  if p.name=='PARAM.SFO': require(data.startswith(b'\0PSF'),'Invalid SFO magic')
+                  result.append(item)
+              return result
+
+
+          def project_audit(resources, path=Path('input/project.json')):
+              # Optional explicit project inventory. Absence is a blocker, not an implicit approval.
+              if not path.is_file(): return {'status':'MANIFEST_REQUIRED','missing_assets':[],'missing_install_files':None,'native_ready':False}
+              require(not path.is_symlink() and path.stat().st_size<=1024*1024,'Unsafe project manifest')
+              m=decode(path.read_bytes()); require(m.get('target')==TARGET,'Project target mismatch')
+              expected=m.get('assets'); install=m.get('install_files')
+              require(isinstance(expected,list) and bool(expected) and all(isinstance(a,dict) and valid_id(a.get('id')) and a.get('category') in ('generic','weapon','shield','armor','enemy','invader','boss','area') for a in expected),'Invalid expected asset inventory')
+              ids=[a['id'].casefold() for a in expected]; require(len(ids)==len(set(ids)),'Duplicate expected asset ID')
+              require(isinstance(install,list) and all(isinstance(n,str) and 0<len(n)<=300 and not n.startswith('/') and '\\' not in n and all(part not in ('','.','..') for part in n.split('/')) for n in install),'Unsafe native install inventory')
+              require(len(install)==len({n.casefold() for n in install}),'Duplicate native install path')
+              actual={r['asset']:r for r in resources}; missing=[]; mismatch=[]
+              for a in expected:
+                  r=actual.get(a['id'])
+                  if not r: missing.append(a['id'])
+                  elif r['category']!=a['category']: mismatch.append(a['id'])
+              # Native staging is deliberately unavailable in this alpha. Never infer native files from JSON.
+              return {'status':'INCOMPLETE' if missing or mismatch or not install else 'INTERMEDIATE_INVENTORY_CHECKED','missing_assets':missing,'category_mismatches':mismatch,'unexpected_assets':sorted(set(actual)-{a['id'] for a in expected}),'missing_install_files':install if install else None,'native_ready':False}
+
+          def project_tests():
+              passed=[]
+              with tempfile.TemporaryDirectory() as t:
+                  p=Path(t)/'project.json'; require(project_audit([],p)['status']=='MANIFEST_REQUIRED','Manifest gate');passed.append('missing project manifest')
+                  m={'target':TARGET,'assets':[{'id':'model#012','category':'weapon'}],'install_files':[]}
+                  p.write_text(json.dumps(m)); require(project_audit([],p)['missing_assets']==['model#012'],'Missing project asset');passed.append('missing project asset')
+                  r=[{'asset':'model#012','category':'armor'}]; require(project_audit(r,p)['category_mismatches']==['model#012'],'Category mismatch');passed.append('category mismatch')
+                  m['install_files']=['USRDIR/example.bin'];p.write_text(json.dumps(m));r[0]['category']='weapon'; require(project_audit(r,p)['missing_install_files']==['USRDIR/example.bin'] and not project_audit(r,p)['native_ready'],'Native gate');passed.append('native files remain unverified')
+                  m['install_files']=['../bad'];p.write_text(json.dumps(m))
+                  try: project_audit(r,p)
+                  except ValueError: passed.append('unsafe install path')
+                  else: raise AssertionError('Unsafe install accepted')
+              return passed
+
+
           def main():
-              report = {'engine':'2.1-alpha','target':TARGET,'status':'WAITING_FOR_RESOURCES','pkg_status':'BLOCKED','max_pkg_bytes':MAX_PKG,'resources':[],'errors':[],'warnings':['Native PS3 conversion, installation and memory budget are not validated.','PKG generation is disabled in this alpha.'],'missing_modules':[]}
+              report = {'engine':'2.3-alpha','target':TARGET,'status':'WAITING_FOR_RESOURCES','pkg_status':'BLOCKED','max_pkg_bytes':MAX_PKG,'resources':[],'errors':[],'warnings':['Native PS3 conversion, installation and memory budget are not validated.','PKG generation is disabled in this alpha.'],'missing_modules':[]}
               output=Path('reports/guardian-report.json'); output.parent.mkdir(exist_ok=True)
               try:
-                  report['self_tests']=self_test()
+                  report['self_tests']=self_test()+core_tests()+project_tests()
+                  report['core_samples']=core_inventory()
+                  report['native_blockers']=['PS3 archive loading and paths','PARAM schema and native IDs','FLVER/TPF conversion','HKX collision and animation','map and navmesh','ESD and gameplay integration','native memory and console tests','PKG installation and rollback']
                   if os.environ.get('DS2_PRIVATE') == 'false' and any(p.name in {'GameData.bdt','DlcData.bdt','GameData.bhd.edat','regulation.bnd.dcx','regulation_v100.bnd.dcx','EBOOT.BIN'} for p in Path('.').rglob('*') if p.is_file() and '.git' not in p.parts):
                       report['errors'].append({'error':'Original game resources detected in a public repository. Remove them from public hosting; use private/local storage.'})
                   for path in sorted(Path('.').rglob('*.ds2physics.zip')):
@@ -320,16 +583,20 @@ jobs:
                       try: report['resources'].append(inspect(path))
                       except Exception as e: report['errors'].append({'file':str(path),'error':str(e)})
                   report['errors'].extend(resolve(report['resources']))
+                  report['project_audit']=project_audit(report['resources'])
                   report['missing_modules']=[f'tools/stages/{m}.py' for m in MODULES if not Path(f'tools/stages/{m}.py').is_file()]
                   if report['errors']: report['status']='VALIDATION_FAILED'
+                  elif report['resources'] and any(r.get('pending_requirements') for r in report['resources']): report['status']='INTERMEDIATE_INCOMPLETE'
                   elif report['resources']: report['status']='INTERMEDIATE_VALIDATED'
               except Exception as e:
                   report['errors'].append({'error':str(e)}); report['status']='VALIDATION_FAILED'
               finally:
                   output.write_text(json.dumps(report,indent=2,ensure_ascii=False),encoding='utf-8')
+                  registry={'schema':'ds2.link.registry/1','target':TARGET,'status':report['status'],'resources':report['resources'] if not report['errors'] else [],'native_ids_verified':False}
+                  output.with_name('link-registry.json').write_text(json.dumps(registry,indent=2,ensure_ascii=False),encoding='utf-8')
                   print(json.dumps(report,indent=2,ensure_ascii=False))
               return int(bool(report['errors']))
-          
+
           if __name__ == '__main__':
               raise SystemExit(main())
           PY
@@ -339,7 +606,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: DS2-Guardian-Report
-          path: reports/guardian-report.json
+          path: reports/
           if-no-files-found: error
           retention-days: 30
 
