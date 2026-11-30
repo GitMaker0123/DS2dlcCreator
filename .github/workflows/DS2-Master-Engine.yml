@@ -1,4 +1,4 @@
-name: DS2 Master Engine 2.3 Alpha
+name: DS2 Master Engine 2.4 Alpha
 
 on:
   workflow_dispatch:
@@ -161,6 +161,34 @@ jobs:
               await page.waitForFunction(()=>document.querySelector('#log').textContent.includes('Simulação ativa'),{},{timeout:60000});
               await page.locator('#stop').click();
               assert.match(await page.locator('#log').textContent(),/encerrada/);
+              if(await page.locator('#autoRig').count()) {
+                await page.locator('#clear').click();
+                await page.locator('#mx').fill('1.1');
+                await page.locator('#transformModel').click();
+                await page.waitForFunction(()=>document.querySelector('#log').textContent.includes('Transformação aplicada'));
+                await page.locator('#autoRig').click();
+                await page.waitForFunction(()=>document.querySelector('#rigStatus').textContent.includes('15/15'),{},{timeout:60000});
+                await page.locator('#savePack').click();
+                await page.waitForFunction(()=>document.querySelector('#clipCount').textContent.includes('19 animações'),{},{timeout:60000});
+                for(const clip of ['walk','run','horizontalL','vertical','thrust','runAttack','jumpAttack','rollAttack','guard','guardAttack','parry','counter','parryCounter']) {
+                  await page.locator('#clipList').selectOption(clip);
+                  await page.locator('#previewAnim').click();
+                  await page.waitForFunction(()=>document.querySelector('#log').textContent.includes('Prévia de animação'));
+                  await page.waitForTimeout(100);
+                  await page.locator('#stopAnim').click();
+                }
+                await page.locator('#shape').selectOption('box');
+                await page.locator('#auto').click();
+                await page.locator('#joint').selectOption('joint_0');
+                await page.locator('#apply').click();
+                const animatedDownload=page.waitForEvent('download',{timeout:60000});
+                await page.locator('#export').click();
+                const animFile=await animatedDownload;await animFile.saveAs('/tmp/rig.ds2physics.zip');
+                assert.equal(await page.locator('#downloadAgain').isVisible(),true);
+                await page.locator('#reopen').setInputFiles('/tmp/rig.ds2physics.zip');
+                await page.waitForFunction(()=>document.querySelector('#log').textContent.includes('Projeto reaberto'),{},{timeout:60000});
+                assert.match(await page.locator('#clipCount').textContent(),/19 animações/);
+              }
               console.log('Browser smoke: passed');
             } finally {await browser.close()}
           })().catch(e=>{console.error(e);process.exit(1)});
@@ -177,6 +205,22 @@ jobs:
                   data=z.read(n)
                   assert len(data)==v['bytes'] and hashlib.sha256(data).hexdigest()==v['sha256']
           print('Browser-generated ZIP and manifest verified')
+          from pathlib import Path
+          import struct
+          if Path('/tmp/rig.ds2physics.zip').exists():
+              with zipfile.ZipFile('/tmp/rig.ds2physics.zip') as z:
+                  assert z.testzip() is None
+                  m=json.loads(z.read('manifest.json')); asset=m['asset']
+                  for n,v in m['files'].items():
+                      data=z.read(n)
+                      assert len(data)==v['bytes'] and hashlib.sha256(data).hexdigest()==v['sha256']
+                  data=z.read(asset+'.glb'); length,kind=struct.unpack_from('<II',data,12)
+                  assert kind==0x4e4f534a
+                  doc=json.loads(data[20:20+length]); assert len(doc['animations'])==19 and doc['skins']
+                  assert len(json.loads(z.read(asset+'.skeleton.json')))==15
+                  assert len(json.loads(z.read(asset+'.animations.json')))==19
+                  assert any(n.get('skin') is not None for n in doc['nodes'])
+              print('Rig and animation GLB export verified')
           PY
 
       - name: Configure Pages
@@ -304,6 +348,41 @@ jobs:
                           require(all(row[0]<acc[a]['count'] for row in accessor_values(i)), 'Mesh index out of bounds')
                       else: require(acc[a]['count']%3==0, 'Non-indexed triangle count invalid')
 
+              nodes=doc.get('nodes',[])
+              def index(i, seq): return type(i) is int and 0<=i<len(seq)
+              for n in nodes:
+                  require(all(index(c,nodes) for c in n.get('children',[])), 'Invalid child node')
+                  if 'mesh' in n: require(index(n['mesh'],meshes), 'Invalid node mesh')
+                  if 'skin' in n: require(index(n['skin'],doc.get('skins',[])), 'Invalid node skin')
+              for skin in doc.get('skins',[]):
+                  js=skin.get('joints',[])
+                  require(isinstance(js,list) and js and all(index(j,nodes) for j in js) and len(set(js))==len(js), 'Invalid skin joints')
+                  if 'skeleton' in skin: require(index(skin['skeleton'],nodes), 'Invalid skin skeleton')
+                  if 'inverseBindMatrices' in skin:
+                      a=skin['inverseBindMatrices']; require(index(a,acc) and acc[a]['type']=='MAT4' and acc[a]['componentType']==5126 and acc[a]['count']>=len(js), 'Invalid bind matrices')
+              for n in nodes:
+                  if 'skin' not in n: continue
+                  require('mesh' in n, 'Skin without mesh'); sk=doc['skins'][n['skin']]
+                  for prim in meshes[n['mesh']]['primitives']:
+                      attrs=prim['attributes']; j=attrs.get('JOINTS_0'); w=attrs.get('WEIGHTS_0')
+                      require(index(j,acc) and index(w,acc) and acc[j]['type']==acc[w]['type']=='VEC4' and acc[j]['componentType'] in (5121,5123), 'Invalid skin attributes')
+                      require(all(all(0<=v<len(sk['joints']) for v in row) for row in accessor_values(j)), 'Joint index out of bounds')
+                      require(all(all(number(v) and v>=0 for v in row) for row in accessor_values(w)), 'Invalid skin weights')
+              for anim in doc.get('animations',[]):
+                  samplers=anim.get('samplers',[]); channels=anim.get('channels',[])
+                  require(samplers and channels, 'Empty animation')
+                  for sp in samplers:
+                      i,o=sp.get('input'),sp.get('output'); interp=sp.get('interpolation','LINEAR')
+                      require(index(i,acc) and index(o,acc) and interp in ('LINEAR','STEP','CUBICSPLINE') and acc[i]['type']=='SCALAR' and acc[i]['componentType']==5126 and acc[o]['componentType']==5126, 'Invalid animation sampler')
+                      ts=[v[0] for v in accessor_values(i)]
+                      require(ts and ts[0]>=0 and all(number(v) for v in ts) and all(a<b for a,b in zip(ts,ts[1:])), 'Invalid animation timestamps')
+                      require(all(all(number(v) for v in row) for row in accessor_values(o)), 'Invalid animation keyframes')
+                  for ch in channels:
+                      require(index(ch.get('sampler'),samplers), 'Invalid animation sampler index')
+                      t=ch.get('target',{}); path=t.get('path'); require(index(t.get('node'),nodes) and path in ('translation','rotation','scale','weights'), 'Invalid animation target')
+                      sp=samplers[ch['sampler']]; i,o=sp['input'],sp['output']
+                      if path!='weights':
+                          require(acc[o]['type']==('VEC4' if path=='rotation' else 'VEC3') and acc[o]['count']==acc[i]['count']*(3 if sp.get('interpolation')=='CUBICSPLINE' else 1), 'Invalid animation output shape')
               return len(meshes)
 
           def inspect(path):
@@ -481,6 +560,30 @@ jobs:
                   reject('invalid attribute index',fixture({'model.glb':modified_glb(lambda d:d['meshes'][0]['primitives'][0]['attributes'].update(NORMAL=99))}))
                   reject('unsupported primitive',fixture({'model.glb':modified_glb(lambda d:d['meshes'][0]['primitives'][0].update(mode=1))}))
                   reject('case duplicate dependency',fixture({'dependencies.json':b'{"requires":["other","OTHER"]}'}))
+                  def anim_glb(change=lambda d:None):
+                      import copy
+                      d=copy.deepcopy(doc); data=struct.pack('<9f',0,0,0,1,0,0,0,1,0)
+                      def acc(values,fmt,ctype,typ,count):
+                          nonlocal data
+                          raw=struct.pack('<'+fmt,*values); off=len(data); data+=raw; data+=b'\0'*((-len(data))%4)
+                          d['bufferViews'].append({'buffer':0,'byteOffset':off,'byteLength':len(raw)})
+                          d['accessors'].append({'bufferView':len(d['bufferViews'])-1,'componentType':ctype,'count':count,'type':typ});return len(d['accessors'])-1
+                      j=acc([0]*12,'12H',5123,'VEC4',3); w=acc([1,0,0,0]*3,'12f',5126,'VEC4',3)
+                      times=acc([0,1],'2f',5126,'SCALAR',2); q=acc([0,0,0,1,0,0,1,0],'8f',5126,'VEC4',2)
+                      mat=acc([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1],'16f',5126,'MAT4',1)
+                      d['meshes'][0]['primitives'][0]['attributes'].update(JOINTS_0=j,WEIGHTS_0=w)
+                      d['nodes']=[{'mesh':0,'skin':0},{'name':'root'}]; d['skins']=[{'joints':[1],'inverseBindMatrices':mat}]
+                      d['animations']=[{'name':'test','samplers':[{'input':times,'output':q}],'channels':[{'sampler':0,'target':{'node':1,'path':'rotation'}}]}]
+                      d['buffers'][0]['byteLength']=len(data); change(d); raw=json.dumps(d).encode();raw+=b' '*((-len(raw))%4)
+                      chunk=struct.pack('<II',len(raw),0x4E4F534A)+raw+struct.pack('<II',len(data),0x004E4942)+data
+                      return struct.pack('<4sII',b'glTF',2,12+len(chunk))+chunk
+                  inspect(fixture({'model.glb':anim_glb()})); passed.append('valid synthetic animated skin')
+                  reject('invalid skin joint',fixture({'model.glb':anim_glb(lambda d:d['skins'][0].update(joints=[99]))}))
+                  reject('invalid skin bind accessor',fixture({'model.glb':anim_glb(lambda d:d['skins'][0].update(inverseBindMatrices=0))}))
+                  reject('invalid animation target',fixture({'model.glb':anim_glb(lambda d:d['animations'][0]['channels'][0]['target'].update(node=99))}))
+                  reject('invalid animation sampler',fixture({'model.glb':anim_glb(lambda d:d['animations'][0]['samplers'][0].update(input=0))}))
+                  reject('invalid animation output shape',fixture({'model.glb':anim_glb(lambda d:d['animations'][0]['channels'][0]['target'].update(path='translation'))}))
+
 
                   reject('bad hash',fixture(corrupt=True))
                   reject('unexpected path',fixture(extra=True))
@@ -570,7 +673,7 @@ jobs:
 
 
           def main():
-              report = {'engine':'2.3-alpha','target':TARGET,'status':'WAITING_FOR_RESOURCES','pkg_status':'BLOCKED','max_pkg_bytes':MAX_PKG,'resources':[],'errors':[],'warnings':['Native PS3 conversion, installation and memory budget are not validated.','PKG generation is disabled in this alpha.'],'missing_modules':[]}
+              report = {'engine':'2.4-alpha','target':TARGET,'status':'WAITING_FOR_RESOURCES','pkg_status':'BLOCKED','max_pkg_bytes':MAX_PKG,'resources':[],'errors':[],'warnings':['Native PS3 conversion, installation and memory budget are not validated.','PKG generation is disabled in this alpha.'],'missing_modules':[]}
               output=Path('reports/guardian-report.json'); output.parent.mkdir(exist_ok=True)
               try:
                   report['self_tests']=self_test()+core_tests()+project_tests()
